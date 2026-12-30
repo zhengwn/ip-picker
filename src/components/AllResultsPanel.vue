@@ -35,6 +35,7 @@ const query = ref('')
 const regionFilter = ref('all')
 const popFilter = ref('all')
 const statusFilter = ref('all')
+const runScope = ref<'precision' | 'all'>('precision')
 const sortBy = defineModel<ResultSortBy>('sortBy', { default: 'tcp' })
 const completedDownloadOnly = defineModel<boolean>('completedDownloadOnly', { default: true })
 const tcpDisplayMetric = defineModel<TcpDisplayMetric>('tcpDisplayMetric', { default: 'runMetric' })
@@ -123,9 +124,23 @@ function compareNullable(a: number | null, b: number | null, descending = false)
   return descending ? b - a : a - b
 }
 
+function explicitResultReason(result: IpResult) {
+  if (result.tcpConnectFailure || result.exclusionCode === 'tcpConnect') {
+    const failure = initialTcpFailureReason(result)
+    if (failure) return failure
+  }
+  return candidateExclusionReason(result) || result.tcpStability?.earlyRejection || ''
+}
+function unmeasuredReason(result: IpResult) {
+  if (props.run.status === 'cancelled') return result.colo ? '测速已停止，未开始精测' : '测速已停止，尚未开始初筛'
+  if (result.colo) return props.run.status === 'running' ? '已识别接入点，等待进入精测' : '已识别接入点，未进入精测'
+  if (result.tcpMs > 0 || result.attempts > 0) return props.run.status === 'running' ? '初筛完成，等待进入精测' : '已完成初筛，未进入精测'
+  return props.run.status === 'running' ? '等待初筛' : '尚未开始初筛'
+}
 function record(result: IpResult) {
   const tcp = completedTcpMetricValue(result, metric.value)
   const resultStatus = status(result)
+  const explicitReason = explicitResultReason(result)
   return {
     result,
     status: resultStatus,
@@ -133,6 +148,7 @@ function record(result: IpResult) {
     tcp,
     tcpFailurePercent: observedFailurePercent(result.tcpStability),
     reason: candidateExclusionReason(result) || result.tcpStability?.earlyRejection,
+    allReason: explicitReason || (hasPrecisionMeasurement(result) ? '' : unmeasuredReason(result)),
     display: describeResultRow(result, props.run, tcp, initialTcp(result), resultStatus),
   }
 }
@@ -149,8 +165,10 @@ function sortValue(entry: ReturnType<typeof record>, order: ResultSortBy): numbe
   }
 }
 const precisionRecords = computed(() => props.run.results.filter(hasPrecisionMeasurement).map(record))
+const allRecords = computed(() => props.run.results.map(record))
+const scopeRecords = computed(() => runScope.value === 'all' ? allRecords.value : precisionRecords.value)
 const initialIssueResults = computed(() => props.run.results.filter(result => !hasPrecisionMeasurement(result) && hasInitialTcpIssue(result)))
-const records = computed(() => initialIssuesOpen.value ? initialIssueResults.value.map(record) : precisionRecords.value)
+const records = computed(() => initialIssuesOpen.value ? initialIssueResults.value.map(record) : scopeRecords.value)
 const tcpChartScaleMs = computed(() => tcpLatencyChartScale(props.run.results))
 const regionalStats = computed(() => {
   const run = props.run
@@ -192,21 +210,22 @@ const identifiedRegions = computed(() => [...new Set([
   ...props.run.results.filter(result => result.colo && /^[A-Z]{2}$/.test(result.regionCode)).map(result => result.regionCode),
 ])].map(location).join('、'))
 const canFilterDownloads = computed(() => props.run.status === 'running' || downloadedCount.value > 0)
-const downloadFilterActive = computed(() => !observationsOpen.value && !initialIssuesOpen.value && canFilterDownloads.value && completedDownloadOnly.value)
+const downloadFilterActive = computed(() => runScope.value === 'precision' && !observationsOpen.value && !initialIssuesOpen.value && canFilterDownloads.value && completedDownloadOnly.value)
 function count(value: number) { return value.toLocaleString('zh-CN') }
-const regionOptions = computed(() => [...new Set(precisionRecords.value.map(record => record.result.regionCode))]
+const regionOptions = computed(() => [...new Set(scopeRecords.value.map(record => record.result.regionCode))]
   .sort((a, b) => location(a).localeCompare(location(b), 'zh-CN')))
-const popOptions = computed(() => [...new Set(precisionRecords.value
+const popOptions = computed(() => [...new Set(scopeRecords.value
   .filter(record => regionFilter.value === 'all' || record.result.regionCode === regionFilter.value)
   .map(record => firstPop(record.result))
   .filter(Boolean))].sort())
 const matchingRecords = computed(() => {
   const search = query.value.trim().toLowerCase()
-  return precisionRecords.value.filter(({ result, download, tcp }) => {
+  const precisionOnly = runScope.value === 'precision'
+  return scopeRecords.value.filter(({ result, download, tcp }) => {
     return (regionFilter.value === 'all' || result.regionCode === regionFilter.value)
       && (popFilter.value === 'all' || firstPop(result) === popFilter.value)
-      && (minDownloadMbps.value === '' || (download != null && download >= minDownloadMbps.value))
-      && (maxTcpMs.value === '' || (tcp != null && tcp <= maxTcpMs.value))
+      && (!precisionOnly || minDownloadMbps.value === '' || (download != null && download >= minDownloadMbps.value))
+      && (!precisionOnly || maxTcpMs.value === '' || (tcp != null && tcp <= maxTcpMs.value))
       && (!search || [result.ip, result.colo, result.city, result.regionCode, location(result.regionCode), ...result.observedColos].some(value => value.toLowerCase().includes(search)))
   })
 })
@@ -222,8 +241,10 @@ const filtered = computed(() => {
     return records.value.filter(({ result }) => result.ip.includes(search))
       .sort((a, b) => ipOrder.compare(a.result.ip, b.result.ip))
   }
-  return statusCandidates.value
-    .filter(record => statusFilter.value === 'all' || record.status === statusFilter.value)
+  const candidates = runScope.value === 'all'
+    ? matchingRecords.value
+    : statusCandidates.value.filter(record => statusFilter.value === 'all' || record.status === statusFilter.value)
+  return candidates
     .sort((a, b) => {
       const order = sortBy.value
       const difference = compareNullable(sortValue(a, order), sortValue(b, order), order === 'download')
@@ -236,17 +257,23 @@ const firstRow = computed(() => (currentPage.value - 1) * pageSize)
 const visibleRows = computed(() => filtered.value.slice(firstRow.value, firstRow.value + pageSize))
 const moreFilterCount = computed(() => [statusFilter.value !== 'all', minDownloadMbps.value !== '', maxTcpMs.value !== ''].filter(Boolean).length)
 const transientFilterCount = computed(() => initialIssuesOpen.value ? Number(!!initialIssueQuery.value.trim())
-  : [!!query.value.trim(), regionFilter.value !== 'all', popFilter.value !== 'all'].filter(Boolean).length + moreFilterCount.value)
+  : [!!query.value.trim(), regionFilter.value !== 'all', popFilter.value !== 'all'].filter(Boolean).length + (runScope.value === 'precision' ? moreFilterCount.value : 0))
 const hasFilters = computed(() => transientFilterCount.value > 0 || downloadFilterActive.value)
 const emptyTitle = computed(() => {
-  if (initialIssuesOpen.value) return records.value.length ? '找不到这个 IP 的初筛记录' : '本轮暂无初筛问题'
-  if (!records.value.length) return props.run.status === 'running' ? '正在寻找可精测的 IP' : '本轮没有精测记录'
+  if (initialIssuesOpen.value) return records.value.length ? '找不到这个 IP 的初筛记录' : '本轮暂无初筛连接异常'
+  if (!records.value.length) {
+    if (runScope.value === 'all') return props.run.status === 'running' ? '正在探测候选 IP' : '本轮没有 IP 记录'
+    return props.run.status === 'running' ? '正在寻找可精测的 IP' : '本轮没有精测记录'
+  }
+  if (runScope.value === 'all') return '没有符合条件的 IP'
   return downloadFilterActive.value && !downloadedCount.value && !transientFilterCount.value ? '还没有完成下载的 IP' : '没有符合条件的精测结果'
 })
 const emptyDescription = computed(() => {
-  if (initialIssuesOpen.value) return records.value.length ? '清除搜索可查看本轮全部初筛问题。' : ''
+  if (initialIssuesOpen.value) return records.value.length ? '清除搜索可查看本轮全部初筛连接异常。' : ''
   if (statusDownloadConflict.value) return '「仅完成下载」隐藏了符合所选状态的记录。'
+  if (runScope.value === 'all') return records.value.length ? '' : (props.run.status === 'running' ? '发现候选 IP 后会显示在这里。' : '')
   if (records.value.length) return downloadFilterActive.value ? '可取消下载筛选，查看已取得的 TCP 精测记录。' : ''
+  if (allRecords.value.length) return '可切换到「全部 IP」查看初筛、排除和未精测记录。'
   return props.run.status === 'running' ? '完成初筛和地区识别后，精测记录会显示在这里。' : ''
 })
 function resetTransientFilters() {
@@ -277,8 +304,15 @@ async function includeIncompleteDownloads() {
 function showObservations() {
   closeSummaryForResults()
   initialIssuesOpen.value = false
+  runScope.value = 'precision'
   resetTransientFilters()
   observationsOpen.value = true
+}
+function showAllResults() {
+  closeSummaryForResults()
+  initialIssuesOpen.value = false
+  resetTransientFilters()
+  runScope.value = 'all'
 }
 function chooseDownloadFilter(event: Event) {
   observationsOpen.value = false
@@ -287,6 +321,7 @@ function chooseDownloadFilter(event: Event) {
 function showQualified(order?: ResultSortBy) {
   closeSummaryForResults()
   initialIssuesOpen.value = false
+  runScope.value = 'precision'
   resetTransientFilters()
   statusFilter.value = 'qualified'
   if (order) sortBy.value = order
@@ -323,9 +358,9 @@ watch(() => props.run.status, status => {
   if (status !== 'running' && statusFilter.value === 'pendingSummary') statusFilter.value = 'all'
 })
 async function resetTableScroll() { await nextTick(); if (resultsTable.value) resultsTable.value.scrollTop = 0 }
-watch([query, regionFilter, popFilter, statusFilter, sortBy, completedDownloadOnly, observationsOpen, minDownloadMbps, maxTcpMs, initialIssuesOpen, initialIssueQuery], () => { page.value = 1; expandedIp.value = null; void resetTableScroll() })
+watch([query, regionFilter, popFilter, statusFilter, sortBy, completedDownloadOnly, observationsOpen, minDownloadMbps, maxTcpMs, initialIssuesOpen, initialIssueQuery, runScope], () => { page.value = 1; expandedIp.value = null; void resetTableScroll() })
 watch(currentPage, () => { expandedIp.value = null; void resetTableScroll() })
-watch(() => props.run.id, () => { observationsOpen.value = false; initialIssuesOpen.value = false; initialIssueQuery.value = ''; resetTransientFilters(); page.value = 1; expandedIp.value = null; summaryOpen.value = false })
+watch(() => props.run.id, () => { observationsOpen.value = false; initialIssuesOpen.value = false; initialIssueQuery.value = ''; runScope.value = 'precision'; resetTransientFilters(); page.value = 1; expandedIp.value = null; summaryOpen.value = false })
 </script>
 
 <template>
@@ -376,7 +411,7 @@ watch(() => props.run.id, () => { observationsOpen.value = false; initialIssuesO
               <dt>已做初筛</dt>
               <dd>
                 {{ count(roundSummary.checkedCandidates) }}<span v-if="roundSummary.checkedCandidates < roundSummary.totalCandidates" title="已初筛 / 抽样数"> / {{ count(roundSummary.totalCandidates) }}</span>
-                <button v-if="initialIssueResults.length && !initialIssuesOpen" type="button" class="text-button initial-issues-link" @click="setInitialIssuesOpen(true)">查看初筛异常（{{ count(initialIssueResults.length) }}）<ChevronRight :size="11" aria-hidden="true" /></button>
+                <button v-if="initialIssueResults.length && !initialIssuesOpen" type="button" class="text-button initial-issues-link" @click="setInitialIssuesOpen(true)">查看初筛连接异常（{{ count(initialIssueResults.length) }}）<ChevronRight :size="11" aria-hidden="true" /></button>
               </dd>
             </div>
             <div><dt>有精测记录</dt><dd>{{ count(roundSummary.precisionCount) }}</dd></div>
@@ -384,7 +419,7 @@ watch(() => props.run.id, () => { observationsOpen.value = false; initialIssuesO
           </dl>
         </div>
 
-        <button v-if="!roundSummary && initialIssueResults.length && !initialIssuesOpen" type="button" class="text-button" @click="setInitialIssuesOpen(true)">查看初筛异常（{{ count(initialIssueResults.length) }}）<ChevronRight :size="11" /></button>
+        <button v-if="!roundSummary && initialIssueResults.length && !initialIssuesOpen" type="button" class="text-button" @click="setInitialIssuesOpen(true)">查看初筛连接异常（{{ count(initialIssueResults.length) }}）<ChevronRight :size="11" /></button>
         <p v-if="run.error">{{ run.error }}</p>
         <h4 v-if="!run.retestIp">各地区统计</h4>
         <table v-if="!run.retestIp">
@@ -409,15 +444,16 @@ watch(() => props.run.id, () => { observationsOpen.value = false; initialIssuesO
     </div>
 
     <div v-if="initialIssuesOpen" class="initial-issues-toolbar">
-      <button type="button" class="text-button initial-issues-back" @click="setInitialIssuesOpen(false)"><ChevronLeft :size="14" aria-hidden="true" />返回精测结果</button>
-      <h3>初筛异常</h3>
+      <button type="button" class="text-button initial-issues-back" @click="setInitialIssuesOpen(false)"><ChevronLeft :size="14" aria-hidden="true" />{{ runScope === 'all' ? '返回全部 IP' : '返回精测结果' }}</button>
+      <h3>初筛连接异常</h3>
       <label class="field initial-issues-search">
-        <span class="visually-hidden">搜索初筛异常 IP</span>
-        <span class="results-search-control"><Search :size="14" aria-hidden="true" /><input ref="initialIssueSearchInput" v-model="initialIssueQuery" type="search" placeholder="搜索 IP 地址" aria-label="搜索初筛异常 IP" /></span>
+        <span class="visually-hidden">搜索初筛连接异常 IP</span>
+        <span class="results-search-control"><Search :size="14" aria-hidden="true" /><input ref="initialIssueSearchInput" v-model="initialIssueQuery" type="search" placeholder="搜索 IP 地址" aria-label="搜索初筛连接异常 IP" /></span>
       </label>
       <button v-if="transientFilterCount" class="text-button" @click="resetTransientFilters">清除搜索</button>
     </div>
-    <div v-if="!initialIssuesOpen" class="all-results-filters" :class="{ 'has-download-toggle': canFilterDownloads }">
+    <div v-if="!initialIssuesOpen" class="all-results-filters" :class="{ 'has-download-toggle': runScope === 'precision' && canFilterDownloads }">
+      <label class="field results-scope"><span class="visually-hidden">本轮结果范围</span><SelectControl compact><select v-model="runScope" aria-label="本轮结果范围"><option value="precision">仅精测</option><option value="all">全部 IP</option></select></SelectControl></label>
       <label class="field results-search"><span class="visually-hidden">搜索 IP、地区或机房</span><span class="results-search-control"><Search :size="14" aria-hidden="true" /><input v-model="query" type="search" placeholder="搜索 IP、地区或机房" aria-label="搜索 IP、地区或机房" /></span></label>
       <label class="field"><span class="visually-hidden">地区</span><SelectControl compact><select v-model="regionFilter" aria-label="地区"><option value="all">全部地区</option><option v-if="regionFilter !== 'all' && !regionOptions.includes(regionFilter)" :value="regionFilter">{{ location(regionFilter) }}</option><option v-for="code in regionOptions" :key="code" :value="code">{{ location(code) }}{{ /^[A-Z]{2}$/.test(code) ? ` · ${code}` : '' }}</option></select></SelectControl></label>
       <label class="field"><span class="visually-hidden">机房（POP）</span><SelectControl compact><select v-model="popFilter" aria-label="机房（POP）"><option value="all">全部机房</option><option v-if="popFilter !== 'all' && !popOptions.includes(popFilter)" :value="popFilter">{{ popFilter }}</option><option v-for="code in popOptions" :key="code" :value="code">{{ code }}</option></select></SelectControl></label>
@@ -433,13 +469,13 @@ watch(() => props.run.id, () => { observationsOpen.value = false; initialIssuesO
           <option value="ip">IP 地址排序</option>
         </select>
       </SelectControl></label>
-      <button ref="moreFiltersTrigger" class="button more-filters-button" :class="{ 'is-active': moreFiltersOpen || moreFilterCount }" :aria-expanded="moreFiltersOpen" aria-controls="additional-result-filters" aria-label="更多筛选" title="更多筛选" @click="moreFiltersOpen = !moreFiltersOpen"><SlidersHorizontal :size="13" /><span class="filter-button-label">更多筛选</span><span v-if="moreFilterCount" class="filter-count">{{ moreFilterCount }}</span><ChevronDown :size="12" :class="{ 'is-open': moreFiltersOpen }" /></button>
-      <label v-if="canFilterDownloads" class="check-field completed-download-toggle" :title="observationsOpen ? '本轮临时显示全部记录，默认筛选偏好保持不变' : '只显示取得全部有效下载样本的 IP'">
+      <button v-if="runScope === 'precision'" ref="moreFiltersTrigger" class="button more-filters-button" :class="{ 'is-active': moreFiltersOpen || moreFilterCount }" :aria-expanded="moreFiltersOpen" aria-controls="additional-result-filters" aria-label="更多筛选" title="更多筛选" @click="moreFiltersOpen = !moreFiltersOpen"><SlidersHorizontal :size="13" /><span class="filter-button-label">更多筛选</span><span v-if="moreFilterCount" class="filter-count">{{ moreFilterCount }}</span><ChevronDown :size="12" :class="{ 'is-open': moreFiltersOpen }" /></button>
+      <label v-if="runScope === 'precision' && canFilterDownloads" class="check-field completed-download-toggle" :title="observationsOpen ? '本轮临时显示全部记录，默认筛选偏好保持不变' : '只显示取得全部有效下载样本的 IP'">
         <input :checked="downloadFilterActive" type="checkbox" aria-describedby="completed-download-help" @change="chooseDownloadFilter" /><span>仅完成下载</span>
       </label>
-      <span v-if="canFilterDownloads" id="completed-download-help" class="visually-hidden">{{ observationsOpen ? '本轮临时显示全部记录，默认筛选偏好保持不变。' : '此筛选选择会自动保存。' }}</span>
+      <span v-if="runScope === 'precision' && canFilterDownloads" id="completed-download-help" class="visually-hidden">{{ observationsOpen ? '本轮临时显示全部记录，默认筛选偏好保持不变。' : '此筛选选择会自动保存。' }}</span>
     </div>
-    <div v-if="moreFiltersOpen && !initialIssuesOpen" id="additional-result-filters" ref="moreFiltersPanel" class="additional-result-filters">
+    <div v-if="moreFiltersOpen && !initialIssuesOpen && runScope === 'precision'" id="additional-result-filters" ref="moreFiltersPanel" class="additional-result-filters">
       <div class="all-results-thresholds">
         <label class="field"><span>测试状态</span><SelectControl compact><select ref="statusSelect" v-model="statusFilter" aria-label="测试状态"><option value="all">全部状态 · {{ statusCandidates.length }}</option><option v-for="option in visibleStatusOptions" :key="option.value" :value="option.value">{{ option.label }} · {{ statusCounts[option.value] }}</option></select></SelectControl></label>
         <label class="field"><span>最低下载速度（Mbps）</span><input v-model.number="minDownloadMbps" type="number" min="0" step="any" placeholder="不限" aria-describedby="results-threshold-help" /></label>
@@ -450,7 +486,7 @@ watch(() => props.run.id, () => { observationsOpen.value = false; initialIssuesO
     </div>
     </div>
 
-    <div v-if="visibleRows.length" ref="resultsTable" class="all-results-table" role="region" :aria-label="initialIssuesOpen ? '初筛连接问题表格，可滚动' : '全部精测结果表格，可滚动'" tabindex="0">
+    <div v-if="visibleRows.length" ref="resultsTable" class="all-results-table" role="region" :aria-label="initialIssuesOpen ? '初筛连接问题表格，可滚动' : runScope === 'all' ? '全部 IP 结果表格，可滚动' : '全部精测结果表格，可滚动'" tabindex="0">
       <table :class="{ 'initial-issues-table': initialIssuesOpen }">
         <colgroup>
           <col class="ip-column" />
@@ -475,14 +511,15 @@ watch(() => props.run.id, () => { observationsOpen.value = false; initialIssuesO
           <template v-for="(record, index) in visibleRows" :key="record.result.ip">
             <tr :class="{ striped: index % 2 === 1 }">
               <td><span class="result-ip-cell">
-                <button v-if="initialIssuesOpen || record.reason || record.result.tcpStability?.attempted || (run.status !== 'running' && record.status !== 'qualified')" type="button" class="icon-button result-reason-trigger" :aria-label="`查看 ${record.result.ip} 的测速详情`" title="查看测速详情" :aria-expanded="expandedIp === record.result.ip" :aria-controls="expandedIp === record.result.ip ? `result-reason-${record.result.ip}` : undefined" @click="expandedIp = expandedIp === record.result.ip ? null : record.result.ip">
+                <button v-if="initialIssuesOpen || record.allReason || record.result.tcpStability?.attempted || (run.status !== 'running' && record.status !== 'qualified')" type="button" class="icon-button result-reason-trigger" :aria-label="`查看 ${record.result.ip} 的测速详情`" title="查看测速详情" :aria-expanded="expandedIp === record.result.ip" :aria-controls="expandedIp === record.result.ip ? `result-reason-${record.result.ip}` : undefined" @click="expandedIp = expandedIp === record.result.ip ? null : record.result.ip">
                   <ChevronRight :size="13" aria-hidden="true" />
                 </button>
                 <span class="mono result-ip">{{ record.result.ip }}</span><button class="icon-button result-copy" :disabled="!desktop || copyingIp !== null" :aria-label="`复制 IP ${record.result.ip}`" :title="desktop ? '复制 IP 地址' : '请在桌面应用中复制'" @click="copyIp(record.result.ip)"><Copy :size="13" aria-hidden="true" /></button></span></td>
               <td v-if="!initialIssuesOpen" :title="record.result.observedColos.length > 1 ? `本次观测到的机房 ${record.result.observedColos.join(' / ')}。表格显示首次观测。` : undefined"><span class="location-cell"><span class="location-name">{{ location(record.result.regionCode) }}</span><span v-if="firstPop(record.result)" class="result-pop">{{ firstPop(record.result) }}</span></span></td>
               <td>
                 <button v-if="record.status === 'retest' && desktop" type="button" class="text-button result-retest-link" :disabled="retestDisabled" :title="quickRetestAdvice(record.result, run) ?? ''" :aria-label="`完整复测 ${record.result.ip}`" @click="emit('retest', record.result.ip)">建议完整复测</button>
-                <span v-else class="result-outcome" :data-tone="record.display.outcome.tone" :title="record.reason || record.display.outcome.label">{{ record.display.outcome.label }}</span>
+                <span v-else class="result-outcome" :data-tone="record.display.outcome.tone" :title="record.allReason || record.display.outcome.label">{{ record.display.outcome.label }}</span>
+                <small v-if="!initialIssuesOpen && runScope === 'all' && record.allReason" class="result-exclusion-reason">{{ record.allReason }}</small>
                 <small v-if="!initialIssuesOpen && record.result.tcpStability && record.tcpFailurePercent != null" class="result-tcp-failures" title="TCP 连接失败次数 / 已探测次数">
                   失败 {{ record.result.tcpStability.failed }}/{{ record.result.tcpStability.attempted }} · {{ failureRateFormat.format(record.tcpFailurePercent) }}%
                 </small>
@@ -508,7 +545,7 @@ watch(() => props.run.id, () => { observationsOpen.value = false; initialIssuesO
             <tr v-if="expandedIp === record.result.ip" :id="`result-reason-${record.result.ip}`" class="result-reason-row">
               <td :colspan="initialIssuesOpen ? 4 : 6">
                 <strong>{{ candidateMeasurementStatus(record.result, run) }}</strong>
-                <p v-if="record.reason">{{ record.reason }}</p>
+                <p v-if="record.allReason">{{ record.allReason }}</p>
                 <p v-if="record.status === 'retest'">{{ quickRetestAdvice(record.result, run) }}</p>
                 <TcpDiagnostics :result="record.result" :config="run.config" />
               </td>
@@ -517,11 +554,11 @@ watch(() => props.run.id, () => { observationsOpen.value = false; initialIssuesO
         </tbody>
       </table>
     </div>
-    <div v-else class="all-results-empty"><span class="results-empty-icon"><Activity v-if="run.status === 'running' && !records.length" :size="24" /><SearchX v-else :size="24" /></span><h3>{{ emptyTitle }}</h3><p v-if="emptyDescription">{{ emptyDescription }}</p><div v-if="!initialIssuesOpen && records.length && (transientFilterCount || downloadFilterActive)" class="results-empty-actions"><button v-if="transientFilterCount" class="button" @click="resetTransientFilters">清除筛选</button><button v-if="downloadFilterActive" class="text-button" @click="showObservations">查看已取得的记录<ChevronRight :size="14" /></button></div></div>
+    <div v-else class="all-results-empty"><span class="results-empty-icon"><Activity v-if="run.status === 'running' && !records.length" :size="24" /><SearchX v-else :size="24" /></span><h3>{{ emptyTitle }}</h3><p v-if="emptyDescription">{{ emptyDescription }}</p><div v-if="!initialIssuesOpen && runScope === 'precision' && !records.length && allRecords.length" class="results-empty-actions"><button type="button" class="button" @click="showAllResults">查看全部 IP</button></div><div v-else-if="!initialIssuesOpen && records.length && (transientFilterCount || downloadFilterActive)" class="results-empty-actions"><button v-if="transientFilterCount" class="button" @click="resetTransientFilters">清除筛选</button><button v-if="downloadFilterActive" class="text-button" @click="showObservations">查看已取得的记录<ChevronRight :size="14" /></button></div></div>
     <div class="all-results-footer">
       <span class="muted small" role="status" aria-live="polite">{{ hasFilters ? `显示 ${count(filtered.length)} / ${count(records.length)} 个 IP` : `共 ${count(records.length)} 个 IP` }}{{ filtered.length > pageSize ? ` · 当前 ${count(firstRow + 1)}–${count(firstRow + visibleRows.length)}` : '' }}</span>
       <button v-if="!initialIssuesOpen && transientFilterCount" class="text-button clear-result-filters" @click="resetTransientFilters">清除筛选</button>
-      <nav v-if="pageCount > 1" class="all-results-pagination" :aria-label="initialIssuesOpen ? '初筛异常分页' : '精测结果分页'"><span class="muted small">{{ currentPage }} / {{ pageCount }} 页</span><button class="icon-button" :disabled="currentPage <= 1" aria-label="上一页" @click="page = currentPage - 1"><ChevronLeft :size="15" aria-hidden="true" /></button><button class="icon-button" :disabled="currentPage >= pageCount" aria-label="下一页" @click="page = currentPage + 1"><ChevronRight :size="15" aria-hidden="true" /></button></nav>
+      <nav v-if="pageCount > 1" class="all-results-pagination" :aria-label="initialIssuesOpen ? '初筛连接异常分页' : runScope === 'all' ? '全部 IP 分页' : '精测结果分页'"><span class="muted small">{{ currentPage }} / {{ pageCount }} 页</span><button class="icon-button" :disabled="currentPage <= 1" aria-label="上一页" @click="page = currentPage - 1"><ChevronLeft :size="15" aria-hidden="true" /></button><button class="icon-button" :disabled="currentPage >= pageCount" aria-label="下一页" @click="page = currentPage + 1"><ChevronRight :size="15" aria-hidden="true" /></button></nav>
     </div>
   </section>
 </template>
@@ -558,8 +595,8 @@ watch(() => props.run.id, () => { observationsOpen.value = false; initialIssuesO
 .results-overview-counts dd { margin: 2px 0 0; font-size: 16px; font-weight: 650; line-height: 20px; }
 .results-overview-counts dd>span { color: var(--muted); font-size: 11px; font-weight: 400; }
 .initial-issues-link { display: flex; min-height: 18px; gap: 2px; margin: 0 auto; padding: 0; color: var(--brand); font-size: 11px; line-height: 16px; white-space: nowrap; }
-.all-results-filters { display: grid; flex: 0 0 auto; grid-template-columns: minmax(130px,1.5fr) minmax(92px,.8fr) minmax(84px,.7fr) minmax(155px,1fr) auto; gap: 8px; padding: 0 20px; }
-.all-results-filters.has-download-toggle { grid-template-columns: minmax(130px,1.5fr) minmax(92px,.8fr) minmax(84px,.7fr) minmax(155px,1fr) auto auto; }
+.all-results-filters { display: grid; flex: 0 0 auto; grid-template-columns: minmax(88px,.6fr) minmax(130px,1.5fr) minmax(92px,.8fr) minmax(84px,.7fr) minmax(155px,1fr) auto; gap: 8px; padding: 0 20px; }
+.all-results-filters.has-download-toggle { grid-template-columns: minmax(88px,.6fr) minmax(130px,1.5fr) minmax(92px,.8fr) minmax(84px,.7fr) minmax(155px,1fr) auto auto; }
 .completed-download-toggle { align-self: center; white-space: nowrap; font-size: 11px; gap: 5px; }
 .completed-download-toggle input { width: 14px; height: 14px; }
 .all-results-filters .field { gap: 0; }
@@ -642,6 +679,7 @@ watch(() => props.run.id, () => { observationsOpen.value = false; initialIssuesO
 .result-outcome[data-tone="warning"] { background: var(--warn-bg); color: color-mix(in srgb, var(--warn) 72%, var(--text)); }
 .result-outcome[data-tone="good"] { background: var(--good-bg); color: color-mix(in srgb, var(--good) 78%, var(--text)); }
 .result-tcp-failures { display: block; margin-top: 2px; color: var(--muted); font-size: 11px; line-height: 14px; font-variant-numeric: tabular-nums; }
+.result-exclusion-reason { display: block; margin-top: 2px; color: var(--muted); font-size: 11px; line-height: 14px; overflow-wrap: anywhere; }
 .result-tcp-value { display: inline-flex; align-items: baseline; gap: 6px; }
 .result-tcp-value small, .result-value-missing { color: var(--muted); font-size: 11px; }
 .result-value-missing { display: block; line-height: 16px; }
@@ -686,7 +724,7 @@ watch(() => props.run.id, () => { observationsOpen.value = false; initialIssuesO
   .all-results-table .result-measurement-cell { padding-inline: 10px; }
 }
 @media (max-width: 640px) {
-  .all-results-filters, .all-results-filters.has-download-toggle { grid-template-columns: minmax(130px,1.4fr) minmax(85px,1fr) minmax(80px,.8fr); }
+  .all-results-filters, .all-results-filters.has-download-toggle { grid-template-columns: minmax(88px,.7fr) minmax(130px,1.4fr) minmax(85px,1fr); }
   .results-sort { grid-column: span 2; }
   .results-overview-counts { border-top: 1px solid var(--line); padding-top: 6px; }
   .results-overview-counts>div:first-child { border-left: 0; }
