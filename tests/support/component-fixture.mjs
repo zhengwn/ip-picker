@@ -33,7 +33,7 @@ const { outputFiles } = await build({
       export { defaultConfig } from './types'
       export { estimateScan } from './scan-estimate'
       export { stabilityFailureKind, summarizeScanResults } from './scan-result-summary'
-      export { validateConfig } from './ui-state'
+      export { stabilityVerdict, validateConfig } from './ui-state'
       export { setInvokeHandler } from '@tauri-apps/api/core'
       export { emitFixtureEvent } from '@tauri-apps/api/event'
       export { setWindowFixture } from '@tauri-apps/api/window'
@@ -101,5 +101,5 @@ try {
   fixture = await import(pathToFileURL(compiledPath).href)
 } finally { await rm(directory, { recursive: true, force: true }) }
 
-export const { App, AllResultsPanel, FavoriteSaveDialog, FavoritesPanel, ScanHistoryPanel, favoriteTestChange, comparisonContextDifferences, preferredFavoriteFolder, rememberFavoriteFolder, compactScanProgress, scanModeLabel, readResultPreferences, defaultConfig, estimateScan, mountComponent, setInvokeHandler, setWindowFixture, stabilityFailureKind, summarizeScanResults, validateConfig } = fixture
+export const { App, AllResultsPanel, FavoriteSaveDialog, FavoritesPanel, ScanHistoryPanel, favoriteTestChange, comparisonContextDifferences, preferredFavoriteFolder, rememberFavoriteFolder, compactScanProgress, scanModeLabel, readResultPreferences, defaultConfig, estimateScan, mountComponent, setInvokeHandler, setWindowFixture, stabilityFailureKind, stabilityVerdict, summarizeScanResults, validateConfig } = fixture
 export const { emitFixtureEvent, reactive } = fixture

@@ -111,6 +111,33 @@ test('download-only history identifies the timeout difference that triggers a se
   ])
 })
 
+test('history treats skipped download-only settings as shared comparison fields', async context => {
+  const ip = '104.16.0.1'
+  const full = match(ip, 'en0')
+  const downloadOnly = match(ip, 'en0')
+  downloadOnly.run.id = 'download-only'
+  downloadOnly.run.downloadOnly = true
+  let entries = [full, downloadOnly]
+  setInvokeHandler(async command => command === 'get_scan_history' ? { limit: 10, entries: [] } : entries)
+  const mounted = mountComponent(ScanHistoryPanel, { desktop: true, active: true, revision: 0 })
+  context.after(() => mounted.unmount())
+  const { state } = mounted
+  state.openComparison(ip)
+  await setImmediate()
+
+  assert.equal(state.changedSettings.value.size, 0)
+  assert.deepEqual(state.comparisonWarnings.value, [])
+  assert.equal(state.infoLabel.value, '对比说明')
+
+  downloadOnly.run.config = { ...downloadOnly.run.config, downloadSeconds: downloadOnly.run.config.downloadSeconds + 1 }
+  entries = [full, downloadOnly]
+  state.retry.value++
+  await setImmediate()
+  assert.deepEqual([...state.changedSettings.value], ['下载计划'])
+  assert.deepEqual(state.comparisonWarnings.value, ['测速参数不同'])
+  assert.equal(state.infoLabel.value, '对比条件有差异')
+})
+
 test('history compares whether legacy TCP latency screening was enabled and its threshold', async context => {
   const ip = '104.16.0.1'
   const entries = [200, 300, null, 200].map((maxTcpMs, index) => {
