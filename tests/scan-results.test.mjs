@@ -427,6 +427,65 @@ test('regional and exclusion diagnostics survive a finished scan with zero preci
   assert.ok(state.exclusions.value.some(reason => reason.key === 'region-filter' && reason.count === 1))
 })
 
+test('all IP view lists every non-precision result with its exclusion reason', context => {
+  const tcpFailure = candidate('104.16.0.1', {
+    exclusionCode: 'tcpConnect',
+    tcpConnectFailure: { kind: 'timeout', elapsedMs: 1501 },
+  })
+  const httpsTimeout = candidate('104.16.0.2', { attempts: 1, exclusionCode: 'httpsTimeout' })
+  const regionMismatch = candidate('104.16.0.3', { regionCode: 'US', colo: 'LAX', attempts: 1, exclusionCode: 'regionMismatch' })
+  const state = mount(context, AllResultsPanel, {
+    run: finishedRun([tcpFailure, httpsTimeout, regionMismatch], { HK: 0, JP: 0, US: 1 }), savedIps: new Set(), favoriteDisabled: false,
+  })
+
+  assert.equal(state.runScope.value, 'precision')
+  assert.equal(state.records.value.length, 0)
+  assert.equal(state.visibleRows.value.length, 0)
+  assert.equal(state.emptyTitle.value, '本轮没有精测记录')
+  assert.equal(state.emptyDescription.value, '可切换到「全部 IP」查看初筛、排除和未精测记录。')
+  assert.deepEqual(state.initialIssueResults.value.map(result => result.ip), [tcpFailure.ip])
+
+  state.runScope.value = 'all'
+  const rows = Object.fromEntries(state.visibleRows.value.map(row => [row.result.ip, row]))
+  assert.deepEqual(Object.keys(rows).sort(), [tcpFailure.ip, httpsTimeout.ip, regionMismatch.ip].sort())
+  assert.equal(rows[tcpFailure.ip].allReason, '连接超时')
+  assert.equal(rows[httpsTimeout.ip].allReason, 'HTTPS 请求超时')
+  assert.equal(rows[regionMismatch.ip].allReason, '实际响应地区不在所选范围')
+  assert.equal(state.records.value.length, 3)
+
+  state.completedDownloadOnly.value = true
+  state.statusFilter.value = 'qualified'
+  assert.equal(state.visibleRows.value.length, 3)
+
+  state.setInitialIssuesOpen(true)
+  assert.deepEqual(state.visibleRows.value.map(row => row.result.ip), [tcpFailure.ip])
+  state.setInitialIssuesOpen(false)
+  assert.equal(state.runScope.value, 'all')
+  assert.equal(state.visibleRows.value.length, 3)
+
+  state.runScope.value = 'precision'
+  state.showAllResults()
+  assert.equal(state.runScope.value, 'all')
+  assert.equal(state.statusFilter.value, 'all')
+  assert.equal(state.visibleRows.value.length, 3)
+})
+
+test('all IP view explains POP discovery, admission and stopped rows', context => {
+  const discovered = candidate('104.16.0.4', { regionCode: 'JP', colo: 'NRT', tcpMs: 20 })
+  const admission = candidate('104.16.0.5', { regionCode: 'HK', colo: 'HKG', tcpMs: 80, exclusionCode: 'regionalAdmission' })
+  const stopped = candidate('104.16.0.6', { exclusionCode: 'cancelled' })
+  const run = finishedRun([discovered, admission, stopped], { HK: 1, JP: 1 })
+  run.status = 'cancelled'
+  const state = mount(context, AllResultsPanel, { run, savedIps: new Set(), favoriteDisabled: false })
+
+  assert.equal(state.visibleRows.value.length, 0)
+  state.runScope.value = 'all'
+  const reasons = Object.fromEntries(state.visibleRows.value.map(row => [row.result.ip, row.allReason]))
+  assert.equal(reasons[discovered.ip], '测速已停止，未开始精测')
+  assert.equal(reasons[admission.ip], '按初筛 TCP 延迟排序后未入围，未精测')
+  assert.equal(reasons[stopped.ip], '测速已停止，未完成必要复测')
+})
+
 test('a finished scan with no completed downloads shows precision outcomes without changing the preference', context => {
   const earlyStop = candidate('104.16.0.1', {
     regionCode: 'HK', colo: 'HKG',
