@@ -495,8 +495,12 @@ export function stabilityVerdict(result: IpResult, config: ScanConfig): 'passed'
   const latency = completedTcpMetricValue(result, config.stabilityLatencyMetric ?? 'max')
   const failures = observedFailurePercent(stats)
   if (stats.succeeded === 0) return 'failed'
-  if (latency == null || failures == null || config.maxTcpMs == null) return 'incomplete'
-  return latency <= config.maxTcpMs && failures <= config.maxStabilityFailurePercent ? 'passed' : 'failed'
+  if (failures == null) return 'incomplete'
+  if (config.maxTcpMs != null) {
+    if (latency == null) return 'incomplete'
+    if (latency > config.maxTcpMs) return 'failed'
+  }
+  return failures <= config.maxStabilityFailurePercent ? 'passed' : 'failed'
 }
 
 /** A settled candidate has a result, not merely a finished stability sub-stage. */

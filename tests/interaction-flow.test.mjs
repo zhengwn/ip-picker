@@ -258,6 +258,32 @@ test('before/after comparisons distinguish changed conditions, partial data and 
   assert.deepEqual(comparisonContextDifferences({ config, colo: '' }, { config, colo: '' }), ['网络路径未完整记录'])
 })
 
+test('a retest stopped before probing does not mark a newly saved favorite as updated', () => {
+  const config = defaultConfig()
+  const job = { run: run([]), favoriteIds: ['saved'] }
+  job.run.status = 'cancelled'
+  const entry = {
+    id: 'saved', folderId: 'home', savedAt: job.run.startedAt, runId: job.run.id,
+    runStatus: 'cancelled', runStartedAt: job.run.startedAt, config,
+    result: { ip: '104.16.0.1', regionCode: '', city: '', colo: '', observedColos: [], tcpMs: 0,
+      httpsMs: 0, jitterMs: 0, attempts: 0, successCount: 0, downloadMbps: 0,
+      downloadSamplesMbps: [], measurementPassed: false, eligible: false },
+  }
+  const untested = favoriteTestChange(entry, job)
+  assert.equal(untested.label, '本轮未更新')
+  assert.equal(untested.changed, false)
+  assert.deepEqual(untested.differences, [])
+
+  entry.result = result('104.16.0.1', 20, 40)
+  assert.equal(favoriteTestChange(entry, job).label, '本轮已更新')
+  assert.equal(favoriteTestChange(entry, job).changed, true)
+
+  const downloadRun = { ...run([entry.result]), id: 'download-run', downloadOnly: true }
+  entry.downloadTest = { runId: downloadRun.id, testedAt: downloadRun.startedAt, config, result: { ...entry.result, tcpMs: 0, colo: '', observedColos: [], tcpStability: undefined, attempts: 0, successCount: 0, downloadMbps: 0, downloadSamplesMbps: [] } }
+  const downloadJob = { run: downloadRun, favoriteIds: ['saved'] }
+  assert.equal(favoriteTestChange(entry, downloadJob).changed, false)
+})
+
 test('last-used folder preference falls back after deletion and tolerates unavailable storage', context => {
   const original = Object.getOwnPropertyDescriptor(globalThis, 'window')
   context.after(() => { if (original) Object.defineProperty(globalThis, 'window', original); else delete globalThis.window })

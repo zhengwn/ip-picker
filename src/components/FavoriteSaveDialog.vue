@@ -4,7 +4,7 @@ import { invoke } from '@tauri-apps/api/core'
 import { Check, CircleAlert, LoaderCircle, Plus, Star, Trash2, X } from '@lucide/vue'
 import { regionName, type IpResult, type ScanRun } from '../types'
 import { candidateMeasurementStatus, targetHost } from '../ui-state'
-import { favoriteDate, favoriteError, favoriteNumber, favoriteTcpSummary, type FavoriteLibrary } from '../favorites'
+import { favoriteDate, favoriteError, favoriteNumber, favoriteTcpSummary, unicodeLength, type FavoriteLibrary } from '../favorites'
 import SelectControl from './SelectControl.vue'
 import { preferredFavoriteFolder, rememberFavoriteFolder } from '../favorite-preferences'
 
@@ -41,8 +41,8 @@ const tcpSummary = computed(() => favoriteTcpSummary(props.result, props.run.con
 const existing = computed(() => entriesByFolder.value.get(folderId.value))
 const selectedFolder = computed(() => props.library.folders.find(folder => folder.id === folderId.value))
 const confirmingRemoval = computed(() => removeTargetId.value !== null && existing.value?.id === removeTargetId.value)
-const invalidFolderName = computed(() => !newFolderName.value.trim() || newFolderName.value.trim().length > 40 || props.library.folders.some(folder => folder.name === newFolderName.value.trim()))
-const saveDisabled = computed(() => !props.desktop || !!pending.value || confirmingRemoval.value || !selectedFolder.value || note.value.length > 500)
+const invalidFolderName = computed(() => !newFolderName.value.trim() || unicodeLength(newFolderName.value.trim()) > 40 || props.library.folders.some(folder => folder.name === newFolderName.value.trim()))
+const saveDisabled = computed(() => !props.desktop || !!pending.value || confirmingRemoval.value || !selectedFolder.value || unicodeLength(note.value) > 500)
 
 watch(folderId, () => {
   note.value = existing.value?.note ?? ''
@@ -198,11 +198,11 @@ onBeforeUnmount(() => { dialog.value?.close(); restoreFocus() })
               <option v-for="folder in library.folders" :key="folder.id" :value="folder.id">{{ folder.name }}{{ entriesByFolder.has(folder.id) ? '（已收藏）' : '' }}</option>
             </select>
           </SelectControl>
-          <div v-if="newFolderOpen && !confirmingRemoval" id="favorite-new-folder" class="favorite-new-folder"><label class="field"><span>新收藏夹名称</span><input ref="folderNameInput" v-model="newFolderName" :disabled="!!pending || !desktop" maxlength="40" placeholder="例如：联通流量" @keydown.enter.prevent="createFolder" /></label><button class="button" type="button" :disabled="!!pending || !desktop || invalidFolderName" @click="createFolder"><LoaderCircle v-if="pending === 'folder'" :size="13" class="spinning" aria-hidden="true" />{{ pending === 'folder' ? '新建中…' : '新建' }}</button><p v-if="newFolderName.trim() && invalidFolderName" class="favorite-save-error">名称已存在，或超过 40 个字。</p></div>
+          <div v-if="newFolderOpen && !confirmingRemoval" id="favorite-new-folder" class="favorite-new-folder"><label class="field"><span>新收藏夹名称</span><input ref="folderNameInput" v-model="newFolderName" :disabled="!!pending || !desktop" placeholder="例如：联通流量" @keydown.enter.prevent="createFolder" /></label><button class="button" type="button" :disabled="!!pending || !desktop || invalidFolderName" @click="createFolder"><LoaderCircle v-if="pending === 'folder'" :size="13" class="spinning" aria-hidden="true" />{{ pending === 'folder' ? '新建中…' : '新建' }}</button><p v-if="newFolderName.trim() && invalidFolderName" class="favorite-save-error">名称已存在，或超过 40 个字。</p></div>
           <p v-if="folderStatus" class="favorite-save-status" role="status"><Check :size="13" aria-hidden="true" /><span>{{ folderStatus }}</span></p>
           <p v-if="confirmingRemoval" id="favorite-remove-description" class="favorite-existing-note"><CircleAlert :size="14" aria-hidden="true" /><span>将从「{{ selectedFolder?.name }}」移除此 IP 的收藏、备注和测试快照。</span></p>
           <p v-else-if="existing" class="favorite-existing-note"><CircleAlert :size="14" aria-hidden="true" /><span>「更新本次测试」只更新所选分类的测试快照和备注。</span></p>
-          <label v-if="!confirmingRemoval" class="field favorite-save-note"><span class="favorite-note-label"><span>备注 <small>可选</small></span><span class="favorite-note-count">{{ note.length }} / 500</span></span><textarea v-model="note" :disabled="!!pending || !desktop" maxlength="500" placeholder="记录适用网络或使用体验" /></label>
+          <label v-if="!confirmingRemoval" class="field favorite-save-note"><span class="favorite-note-label"><span>备注 <small>可选</small></span><span class="favorite-note-count">{{ unicodeLength(note) }} / 500</span></span><textarea v-model="note" :disabled="!!pending || !desktop" placeholder="记录适用网络或使用体验" /></label>
         </div>
         <p v-if="error" class="favorite-save-error favorite-save-command-error" role="alert" tabindex="0" aria-label="提交错误，可滚动查看完整内容"><CircleAlert :size="14" aria-hidden="true" /><span>{{ error }}</span></p>
         <div v-if="confirmingRemoval" class="favorite-save-actions is-confirming">

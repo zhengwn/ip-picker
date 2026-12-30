@@ -237,7 +237,10 @@ const settingsByRun = computed(() => new Map(matches.value.map(({ run }) => [run
 const runSettings = computed(() => run.value ? comparisonSettings(run.value) : [])
 const changedSettings = computed(() => {
   const settings = [...settingsByRun.value.values()]
-  return new Set(settings[0]?.filter((field, index) => settings.some(fields => fields[index].value !== field.value)).map(field => field.label))
+  return new Set(settings[0]?.filter((_, index) => {
+    const values = new Set(settings.map(fields => fields[index].value).filter(value => value !== '跳过'))
+    return values.size > 1
+  }).map(field => field.label))
 })
 
 const comparisonWarnings = computed(() => {

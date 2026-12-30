@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { setImmediate } from 'node:timers/promises'
 import test from 'node:test'
-import { AllResultsPanel, App, FavoriteSaveDialog, defaultConfig, emitFixtureEvent, mountComponent, reactive, setInvokeHandler, setWindowFixture } from './support/component-fixture.mjs'
+import { AllResultsPanel, App, FavoriteSaveDialog, FavoritesPanel, defaultConfig, emitFixtureEvent, mountComponent, reactive, setInvokeHandler, setWindowFixture } from './support/component-fixture.mjs'
 
 function candidate(ip, fields = {}) {
   return {
@@ -311,6 +311,37 @@ test('favorite management updates or removes the selected folder entry', async c
   assert.deepEqual(calls.at(-1), ['delete_favorite', { favoriteId: 'mobile-entry' }])
   assert.equal(changeEvents[0].revision, 2)
   assert.deepEqual(changeEvents[0].entries.map(entry => entry.id), ['home-entry'])
+})
+
+test('favorite name and note limits count Unicode characters like the native store', context => {
+  const config = defaultConfig()
+  const library = { folders: [{ id: 'home', name: '家用' }], entries: [] }
+  setInvokeHandler(async () => library)
+  const panel = mount(context, FavoritesPanel, { desktop: true, config, library })
+  const emoji = '😀'
+  panel.action.value = 'createFolder'
+  panel.name.value = emoji.repeat(40)
+  assert.equal(panel.invalidName.value, false)
+  panel.name.value = emoji.repeat(41)
+  assert.equal(panel.invalidName.value, true)
+  panel.action.value = 'addIp'
+  panel.manualIp.value = '104.16.0.1'
+  panel.folderId.value = 'home'
+  panel.note.value = emoji.repeat(500)
+  assert.equal(panel.formInvalid.value, false)
+  panel.note.value = emoji.repeat(501)
+  assert.equal(panel.formInvalid.value, true)
+
+  const result = candidate('104.16.0.1')
+  const dialog = mount(context, FavoriteSaveDialog, { desktop: true, open: true, run: finishedRun([result]), result, library })
+  dialog.newFolderName.value = emoji.repeat(40)
+  assert.equal(dialog.invalidFolderName.value, false)
+  dialog.newFolderName.value = emoji.repeat(41)
+  assert.equal(dialog.invalidFolderName.value, true)
+  dialog.note.value = emoji.repeat(500)
+  assert.equal(dialog.saveDisabled.value, false)
+  dialog.note.value = emoji.repeat(501)
+  assert.equal(dialog.saveDisabled.value, true)
 })
 
 test('status counts reflect other filters, including the completed download preference', context => {

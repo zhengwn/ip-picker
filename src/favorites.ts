@@ -138,6 +138,7 @@ function compareFavoriteEntry(entry: FavoriteEntry, job: FavoriteTestJob, baseli
   // snapshot. Do not describe that newer snapshot as an untouched retest target.
   if (runId !== job.run.id && Date.parse(entry.savedAt) > Date.parse(job.run.startedAt)) return null
   if (runId !== job.run.id) return { label: '本轮未更新', detail: '保留上次测试记录', changed: false, differences: [] as string[] }
+  if (!baseline && !resultHasTestData((download ?? entry).result)) return { label: '本轮未更新', detail: '尚未取得测试数据', changed: false, differences: [] as string[] }
   if (!baseline) return { label: '本轮已更新', detail: '可在测速历史查看已保留的记录', changed: true, differences: [] as string[] }
   const { config, result } = download ?? entry
   const networkPath = download ? result.networkPath : entry.networkPath
@@ -183,10 +184,17 @@ export interface FavoriteTestStart {
   job: FavoriteTestJob
 }
 
-export function favoriteHasTestData(entry: FavoriteEntry): boolean {
-  const result = entry.result
+function resultHasTestData(result: IpResult): boolean {
   return !!(result.tcpMs || result.colo || result.attempts || result.tcpStability?.probesMs.length || result.downloadSamplesMbps.length
     || (result.exclusionCode ? result.exclusionCode !== 'cancelled' : result.exclusionReason && result.exclusionReason !== '测试已停止，验证或下载复测未完成'))
+}
+
+export function favoriteHasTestData(entry: FavoriteEntry): boolean {
+  return resultHasTestData(entry.result)
+}
+
+export function unicodeLength(value: string): number {
+  return [...value].length
 }
 
 export function favoriteTestPhase(job: FavoriteTestJob): string {

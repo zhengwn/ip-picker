@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { defaultConfig, stabilityFailureKind, summarizeScanResults } from './support/component-fixture.mjs'
+import { defaultConfig, stabilityFailureKind, stabilityVerdict, summarizeScanResults } from './support/component-fixture.mjs'
 
 const config = { ...defaultConfig(), regions: ['HK'], stabilityAttempts: 10 }
 
@@ -61,6 +61,17 @@ test('zero completed downloads preserves evidence of passing TCP and the downstr
   assert.equal(summary.stabilityPassed, 1)
   assert.equal(summary.headline, '没有 IP 完成下载测速')
   assert.match(summary.detail, /下载请求失败/)
+})
+
+test('a historical run without a TCP latency limit judges stability by failure rate alone', () => {
+  const unlimited = { ...config, maxTcpMs: null, maxStabilityFailurePercent: 10 }
+  const slow = candidate({ tcpStability: stability(Array(10).fill(500)) })
+  assert.equal(stabilityVerdict(slow, unlimited), 'passed')
+  assert.equal(stabilityVerdict(slow, config), 'failed')
+
+  const flaky = candidate({ tcpStability: stability([...Array(9).fill(20), null]) })
+  assert.equal(stabilityVerdict(flaky, { ...unlimited, maxStabilityFailurePercent: 5 }), 'failed')
+  assert.equal(stabilityVerdict(flaky, { ...unlimited, maxStabilityFailurePercent: 10 }), 'passed')
 })
 
 test('failure categories distinguish old latency stops and completed connection rejections', () => {
