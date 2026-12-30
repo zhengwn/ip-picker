@@ -63,7 +63,11 @@ impl HistorySummary {
             started_at: run.started_at.clone(),
             finished_at: run.finished_at.clone(),
             network_path: run.progress.network_path.clone(),
-            result_count: run.results.len(),
+            result_count: run
+                .results
+                .iter()
+                .filter(|result| was_attempted(result))
+                .count(),
             target_url: run.config.target_url.clone(),
         }
     }
@@ -77,8 +81,7 @@ pub struct ScanHistory {
 
 pub fn has_history_results(run: &ScanRun) -> bool {
     match run.status.as_str() {
-        "completed" => !run.results.is_empty(),
-        "cancelled" | "failed" => run.results.iter().any(was_attempted),
+        "completed" | "cancelled" | "failed" => run.results.iter().any(was_attempted),
         _ => false,
     }
 }
@@ -109,9 +112,10 @@ pub fn recent_runs<'a>(
 pub fn compare_ip(runs: Vec<(HistoryKind, &ScanRun)>, ip: &str) -> Vec<HistoryEntry> {
     runs.into_iter()
         .filter_map(|(kind, run)| {
-            let result = run.results.iter().find(|result| {
-                result.ip == ip && (run.status == "completed" || was_attempted(result))
-            })?;
+            let result = run
+                .results
+                .iter()
+                .find(|result| result.ip == ip && was_attempted(result))?;
             let comparison = ScanRun {
                 update_revision: run.update_revision,
                 quick_validation: run.quick_validation,
@@ -133,4 +137,94 @@ pub fn compare_ip(runs: Vec<(HistoryKind, &ScanRun)>, ip: &str) -> Vec<HistoryEn
             })
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{ExclusionCode, IpResult, ScanConfig, ScanProgress};
+
+    fn completed_run(id: &str, started_at: &str, results: Vec<IpResult>) -> ScanRun {
+        ScanRun {
+            update_revision: 0,
+            quick_validation: Some(false),
+            retest_ip: None,
+            download_only: true,
+            id: id.into(),
+            status: "completed".into(),
+            started_at: started_at.into(),
+            finished_at: Some(started_at.into()),
+            config: ScanConfig::default(),
+            progress: ScanProgress::default(),
+            results,
+            error: None,
+        }
+    }
+
+    fn budget_skipped(ip: &str) -> IpResult {
+        let mut result = IpResult::new(ip.parse().unwrap());
+        result.exclude(
+            ExclusionCode::DownloadBudget,
+            "剩余下载预算不足以安排全部复测轮次",
+        );
+        result
+    }
+
+    fn attempted(ip: &str) -> IpResult {
+        let mut result = IpResult::new(ip.parse().unwrap());
+        result.attempts = 1;
+        result.tcp_ms = 20.0;
+        result
+    }
+
+    #[test]
+    fn completed_runs_without_attempted_rows_are_not_history() {
+        let skipped = completed_run(
+            "download-budget",
+            "2026-10-23T00:00:00Z",
+            vec![budget_skipped("104.16.1.1")],
+        );
+        assert!(!has_history_results(&skipped));
+        assert!(compare_ip(vec![(HistoryKind::Scan, &skipped)], "104.16.1.1").is_empty());
+        let summary =
+            serde_json::to_value(HistorySummary::new(HistoryKind::Scan, &skipped)).unwrap();
+        assert_eq!(summary["resultCount"], 0);
+
+        let archived: Vec<_> = (0..HISTORY_LIMIT)
+            .map(|index| HistoryEntry {
+                kind: HistoryKind::Scan,
+                run: Arc::new(completed_run(
+                    &format!("skipped-{index}"),
+                    &format!("2026-10-23T00:{index:02}:00Z"),
+                    vec![budget_skipped("104.16.1.2")],
+                )),
+                file_id: None,
+            })
+            .collect();
+        let earlier = completed_run(
+            "attempted",
+            "2026-10-22T00:00:00Z",
+            vec![attempted("104.16.1.3")],
+        );
+        let recent = recent_runs(&archived, Some(&earlier), None);
+        assert_eq!(recent.len(), 1);
+        assert_eq!(recent[0].1.id, "attempted");
+    }
+
+    #[test]
+    fn completed_history_and_comparisons_ignore_unattempted_rows() {
+        let run = completed_run(
+            "mixed",
+            "2026-10-23T00:00:00Z",
+            vec![attempted("104.16.1.1"), budget_skipped("104.16.1.2")],
+        );
+        assert!(has_history_results(&run));
+        let summary = serde_json::to_value(HistorySummary::new(HistoryKind::Scan, &run)).unwrap();
+        assert_eq!(summary["resultCount"], 1);
+        let runs = vec![(HistoryKind::Scan, &run)];
+        let compared = compare_ip(runs.clone(), "104.16.1.1");
+        assert_eq!(compared.len(), 1);
+        assert_eq!(compared[0].run.results.len(), 1);
+        assert!(compare_ip(runs, "104.16.1.2").is_empty());
+    }
 }

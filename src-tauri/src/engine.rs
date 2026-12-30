@@ -7,7 +7,7 @@ use crate::model::{
     ScanCommandError, ScanConfig, ScanProgress, StabilityBatch,
 };
 use crate::stability::{measure_tcp_connect, TcpConnectFailure, TcpConnectFailureKind};
-use futures_util::{stream, StreamExt};
+use futures_util::{stream, FutureExt, Stream, StreamExt};
 use ipnet::Ipv4Net;
 use rand::Rng;
 use reqwest::{header, redirect::Policy, Client, Response};
@@ -16,6 +16,7 @@ use std::{
     collections::{BTreeMap, BTreeSet, HashSet, VecDeque},
     net::{IpAddr, Ipv4Addr, SocketAddr},
     ops::Range,
+    pin::Pin,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -93,6 +94,46 @@ struct State {
     progress: ScanProgress,
     results: Vec<IpResult>,
     last_event: Instant,
+}
+
+enum StreamStep<T> {
+    Item(T),
+    Finished,
+    Cancelled,
+}
+
+/// Prefer an already completed item over cancellation, then drain any further
+/// ready items before stopping. Cancellation must not discard measurements
+/// whose concurrent requests have already finished.
+async fn next_preferring_ready<T, S>(
+    mut stream: Pin<&mut S>,
+    cancellation: &CancellationToken,
+    cancelled: &mut bool,
+) -> StreamStep<T>
+where
+    S: Stream<Item = T> + ?Sized,
+{
+    if !*cancelled {
+        let step = {
+            let mut stream = stream.as_mut();
+            tokio::select! {
+                biased;
+                _ = cancellation.cancelled() => None,
+                next = stream.next() => {
+                    Some(next.map_or(StreamStep::Finished, StreamStep::Item))
+                }
+            }
+        };
+        if let Some(step) = step {
+            return step;
+        }
+        *cancelled = true;
+    }
+    match stream.as_mut().next().now_or_never() {
+        Some(Some(item)) => StreamStep::Item(item),
+        Some(None) => StreamStep::Finished,
+        None => StreamStep::Cancelled,
+    }
 }
 
 struct ProgressUpdates<'a> {
@@ -407,11 +448,13 @@ async fn run_candidates(
     }))
     .buffer_unordered(config.tcp_concurrency);
     tokio::pin!(tcp);
-    while let Some((index, path, outcome)) = tokio::select! {
-        biased;
-        _ = cancellation.cancelled() => { return Ok(state.cancel(&config, scope, &callback)); }
-        next = tcp.next() => next
-    } {
+    let mut cancelled = false;
+    loop {
+        let (index, path, outcome) =
+            match next_preferring_ready(tcp.as_mut(), &cancellation, &mut cancelled).await {
+                StreamStep::Item(item) => item,
+                StreamStep::Finished | StreamStep::Cancelled => break,
+            };
         if scope == ScanScope::Targeted {
             if index == 0 {
                 state.progress.network_path = path.clone();
@@ -428,6 +471,9 @@ async fn run_candidates(
         }
         state.progress.completed += 1;
         state.emit(&callback, false);
+    }
+    if cancelled {
+        return Ok(state.cancel(&config, scope, &callback));
     }
 
     // Discover EVERY TCP-reachable candidate before regional prioritization.
@@ -447,11 +493,18 @@ async fn run_candidates(
     }))
     .buffer_unordered(config.tcp_concurrency.min(24));
     tokio::pin!(discoveries);
-    while let Some((index, outcome)) = tokio::select! {
-        biased;
-        _ = cancellation.cancelled() => { return Ok(state.cancel(&config, scope, &callback)); }
-        next = discoveries.next() => next
-    } {
+    let mut cancelled = false;
+    loop {
+        let (index, outcome) = match next_preferring_ready(
+            discoveries.as_mut(),
+            &cancellation,
+            &mut cancelled,
+        )
+        .await
+        {
+            StreamStep::Item(item) => item,
+            StreamStep::Finished | StreamStep::Cancelled => break,
+        };
         let item = &mut state.results[index];
         item.attempts = 1;
         match outcome {
@@ -483,6 +536,9 @@ async fn run_candidates(
         }
         state.progress.completed += 1;
         state.emit(&callback, false);
+    }
+    if cancelled {
+        return Ok(state.cancel(&config, scope, &callback));
     }
 
     // Targeted measurements have no geographical admission filter. Keep this
@@ -1076,11 +1132,15 @@ where
             requests.push(verification_request(index, ips[index], &probe));
         }
     }
-    while let Some((index, outcome)) = tokio::select! {
-        biased;
-        _ = cancellation.cancelled() => { return false; }
-        next = requests.next() => next
-    } {
+    let mut cancelled = false;
+    loop {
+        let (index, outcome) =
+            match next_preferring_ready(Pin::new(&mut requests), &cancellation, &mut cancelled)
+                .await
+            {
+                StreamStep::Item(item) => item,
+                StreamStep::Finished | StreamStep::Cancelled => break,
+            };
         let item = &mut state.results[index];
         item.attempts += 1;
         let samples = timings.entry(index).or_default();
@@ -1099,16 +1159,22 @@ where
         // One failed service check or cross-region POP observation excludes this
         // candidate immediately; other candidates can use its released slot.
         if item.attempts < config.verification_attempts && !item.is_excluded() {
-            requests.push(verification_request(index, ips[index], &probe));
-        } else {
-            state.progress.completed += 1;
-            if let Some(index) = pending.next() {
+            if !cancelled {
                 requests.push(verification_request(index, ips[index], &probe));
             }
+        } else {
+            state.progress.completed += 1;
+            if !cancelled {
+                if let Some(index) = pending.next() {
+                    requests.push(verification_request(index, ips[index], &probe));
+                }
+            }
         }
-        state.emit(callback, false);
+        if !cancelled {
+            state.emit(callback, false);
+        }
     }
-    true
+    !cancelled
 }
 
 async fn verification_request<F, Fut>(
@@ -1387,24 +1453,44 @@ async fn measure_download_response(
     let colo = ray_colo(response.headers());
     let deadline = tokio::time::Instant::now() + Duration::from_secs(config.download_seconds);
     let mut received = 0_u64;
-    loop {
+    let reached_deadline = loop {
         let next = tokio::select! {
             biased;
-            _ = tokio::time::sleep_until(deadline) => break,
-            next = response.chunk() => next.map_err(request_error)?
+            _ = tokio::time::sleep_until(deadline) => break true,
+            next = response.chunk() => next,
         };
         match next {
-            Some(bytes) => {
+            Ok(Some(bytes)) => {
                 // Count actual received data in both budget modes. Budgeted
                 // requests have already checked the HTTP framing above.
                 received += bytes.len() as u64;
                 counter.store(received, std::sync::atomic::Ordering::Relaxed);
                 if expected_bytes.is_some_and(|bytes| received >= bytes) {
-                    break;
+                    break false;
                 }
             }
-            None => break,
+            Ok(None) => break false,
+            Err(error)
+                if !error.is_timeout()
+                    && expected_bytes.is_some_and(|expected| received < expected) =>
+            {
+                break false;
+            }
+            Err(error) => return Err(request_error(error)),
         }
+    };
+    // A response with a declared length that ends early is a truncated sample,
+    // not a slow one. Reaching the configured body deadline is expected and
+    // remains a valid measurement even when the declared body is larger.
+    if !reached_deadline && expected_bytes.is_some_and(|expected| received < expected) {
+        return Err(ProbeError::new(
+            ExclusionCode::DownloadFailure,
+            format!(
+                "下载响应提前结束，仅收到 {} / {} 字节，样本不完整",
+                received,
+                expected_bytes.unwrap_or_default()
+            ),
+        ));
     }
     if received < MIN_SAMPLE_BYTES {
         return Err(ProbeError::new(
@@ -2484,6 +2570,88 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn cancellation_drains_ready_stream_items_and_stops_at_pending_streams() {
+        let cancellation = CancellationToken::new();
+        cancellation.cancel();
+        let mut ready = Box::pin(stream::iter(vec![1, 2, 3]));
+        let mut cancelled = false;
+        for expected in [1, 2, 3] {
+            match next_preferring_ready(ready.as_mut(), &cancellation, &mut cancelled).await {
+                StreamStep::Item(item) => assert_eq!(item, expected),
+                _ => panic!("ready item was discarded after cancellation"),
+            }
+        }
+        assert!(matches!(
+            next_preferring_ready(ready.as_mut(), &cancellation, &mut cancelled).await,
+            StreamStep::Finished
+        ));
+        assert!(cancelled);
+
+        let pending = stream::pending::<u8>();
+        tokio::pin!(pending);
+        let mut cancelled = false;
+        assert!(matches!(
+            next_preferring_ready(pending.as_mut(), &cancellation, &mut cancelled).await,
+            StreamStep::Cancelled
+        ));
+        assert!(cancelled);
+    }
+
+    #[tokio::test]
+    async fn cancelling_verification_drains_completed_requests_without_starting_more() {
+        let config = ScanConfig {
+            verification_attempts: 5,
+            ..Default::default()
+        };
+        let ip = Ipv4Addr::new(192, 0, 2, 1);
+        let mut row = IpResult::new(ip);
+        row.attempts = 1;
+        row.success_count = 1;
+        row.https_ms = 70.0;
+        observe_colo(&mut row, "SJC");
+        let mut state = verification_state(vec![row]);
+        let cancellation = CancellationToken::new();
+        cancellation.cancel();
+        let calls = std::cell::Cell::new(0);
+        let finished = verify_candidates(
+            &mut state,
+            &[0],
+            &[ip],
+            &mut BTreeMap::from([(0, vec![70.0])]),
+            &config,
+            &cancellation,
+            &(Arc::new(|_| {}) as UpdateCallback),
+            |_| {
+                let call = calls.get() + 1;
+                calls.set(call);
+                async move {
+                    Ok(TraceProbe {
+                        https_ms: 20.0,
+                        colo: "LAX".into(),
+                    })
+                }
+            },
+        )
+        .await;
+        assert!(!finished);
+        assert_eq!(calls.get(), 1, "cancellation started a new probe");
+        assert_eq!(state.progress.completed, 0);
+        let saved = &state.results[0];
+        assert_eq!(saved.attempts, 2);
+        assert_eq!(saved.success_count, 2);
+        assert_eq!(saved.https_ms, 45.0);
+        assert_eq!(saved.observed_colos, vec!["SJC", "LAX"]);
+        let outcome = state.cancel(
+            &config,
+            ScanScope::Targeted,
+            &(Arc::new(|_| {}) as UpdateCallback),
+        );
+        assert!(outcome.cancelled);
+        assert_eq!(outcome.results[0].attempts, 2);
+        assert_eq!(outcome.results[0].observed_colos, vec!["SJC", "LAX"]);
+    }
+
+    #[tokio::test]
     async fn service_verification_keeps_per_ip_serial_order_and_bounds_concurrency() {
         use std::cell::{Cell, RefCell};
         let config = ScanConfig {
@@ -3122,6 +3290,104 @@ mod tests {
         assert_eq!(error.code, ExclusionCode::DownloadFailure);
         assert!(error.message.contains("预算内的明确内容长度"));
         assert_eq!(counter.load(std::sync::atomic::Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test]
+    async fn download_rejects_a_response_that_ends_before_its_declared_length() {
+        use tokio::io::AsyncWriteExt;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            read_http_fixture_headers(&mut socket).await.unwrap();
+            socket
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 131072\r\nCF-Ray: abc-HKG\r\n\r\n",
+                )
+                .await
+                .unwrap();
+            socket
+                .write_all(&vec![b'x'; MIN_SAMPLE_BYTES as usize])
+                .await
+                .unwrap();
+        });
+        let counter = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let config = ScanConfig {
+            request_timeout_ms: 1000,
+            download_budget_enabled: false,
+            download_budget_mi_b: 0,
+            download_seconds: 3,
+            ..Default::default()
+        };
+        let error = tokio::time::timeout(
+            Duration::from_secs(2),
+            measure_download_request(
+                &config,
+                Client::new().get(format!("http://{address}/download")),
+                Ipv4Addr::LOCALHOST,
+                None,
+                counter.clone(),
+            ),
+        )
+        .await
+        .unwrap()
+        .err()
+        .unwrap();
+        server.await.unwrap();
+        assert_eq!(error.code, ExclusionCode::DownloadFailure);
+        assert!(error.message.contains("提前结束"), "{}", error.message);
+        assert!(counter.load(std::sync::atomic::Ordering::Relaxed) >= MIN_SAMPLE_BYTES);
+    }
+
+    #[tokio::test]
+    async fn download_accepts_a_larger_declared_length_when_the_body_deadline_expires() {
+        use tokio::io::AsyncWriteExt;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            read_http_fixture_headers(&mut socket).await.unwrap();
+            socket
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 10485760\r\nCF-Ray: abc-HKG\r\n\r\n",
+                )
+                .await
+                .unwrap();
+            socket.write_all(&vec![b'x'; 128 * 1024]).await.unwrap();
+            std::future::pending::<()>().await;
+        });
+        let counter = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let config = ScanConfig {
+            request_timeout_ms: 250,
+            download_budget_enabled: false,
+            download_budget_mi_b: 0,
+            download_seconds: 1,
+            ..Default::default()
+        };
+        let started = Instant::now();
+        let sample = tokio::time::timeout(
+            Duration::from_secs(2),
+            measure_download_request(
+                &config,
+                Client::new().get(format!("http://{address}/download")),
+                Ipv4Addr::LOCALHOST,
+                None,
+                counter.clone(),
+            ),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        server.abort();
+        assert!(started.elapsed() >= Duration::from_secs(1));
+        assert_eq!(
+            counter.load(std::sync::atomic::Ordering::Relaxed),
+            128 * 1024
+        );
+        assert!(sample.mbps > 0.0);
+        assert_eq!(sample.colo.as_deref(), Some("HKG"));
     }
 
     #[test]

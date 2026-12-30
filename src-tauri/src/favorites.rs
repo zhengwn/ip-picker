@@ -671,7 +671,7 @@ impl FavoriteLibrary {
                 continue;
             };
             let is_new_placeholder = entry.run_id == job.run.id && entry.run_status == "running";
-            if job.run.status != "completed" && !was_attempted(result) && !is_new_placeholder {
+            if !was_attempted(result) && !is_new_placeholder {
                 continue;
             }
             let config = ScanConfig {
@@ -740,6 +740,7 @@ pub(crate) fn checked_ipv4(ip: &str) -> Result<Ipv4Addr, String> {
 pub(crate) fn was_attempted(result: &IpResult) -> bool {
     result.tcp_ms > 0.0
         || result.attempts > 0
+        || result.download_mbps > 0.0
         || !result.download_samples_mbps.is_empty()
         || result
             .tcp_stability
@@ -1369,6 +1370,7 @@ mod tests {
             .update_entry(&id, &third, "edited during test")
             .unwrap();
         job.run.status = "completed".into();
+        job.run.results[0].attempts = 1;
         job.run.results[0].download_mbps = 99.0;
         favorites.apply_test_results(&job);
         let entry = &favorites.entries[0];
@@ -1425,5 +1427,53 @@ mod tests {
         favorites.apply_test_results(&manual);
         assert_eq!(favorites.entries[2].run_status, "cancelled");
         assert_eq!(favorites.entries[2].result.attempts, 0);
+    }
+
+    #[test]
+    fn completed_download_only_budget_skip_preserves_previous_download_test() {
+        let mut library = FavoriteLibrary::default();
+        let folder = library.folders[0].id.clone();
+        library
+            .save_snapshot(&folder, &sample_run(), "104.16.1.1", "keep")
+            .unwrap();
+
+        let mut pending = pending_run();
+        pending.download_only = true;
+        pending.config.download_rounds = 2;
+        pending.config.download_budget_enabled = true;
+        pending.config.download_budget_mi_b = 1;
+        let (mut first, _) = library
+            .prepare_test(pending, Some(&folder), None, None, None)
+            .unwrap();
+        first.run.status = "completed".into();
+        first.run.finished_at = Some("2026-10-23T00:02:00Z".into());
+        first.run.results[0].download_samples_mbps = vec![80.0, 90.0];
+        first.run.results[0].download_mbps = 85.0;
+        library.apply_test_results(&first);
+        let previous = library.entries[0].download_test.clone().unwrap();
+        assert_eq!(previous.result.download_mbps, 85.0);
+
+        let mut pending = pending_run();
+        pending.download_only = true;
+        pending.config.download_rounds = 2;
+        pending.config.download_budget_enabled = true;
+        pending.config.download_budget_mi_b = 1;
+        let (mut second, _) = library
+            .prepare_test(pending, Some(&folder), None, None, None)
+            .unwrap();
+        second.run.id = "budget-run".into();
+        second.run.status = "completed".into();
+        second.run.finished_at = Some("2026-10-23T00:03:00Z".into());
+        second.run.results[0].exclude(
+            ExclusionCode::DownloadBudget,
+            "剩余下载预算不足以安排全部复测轮次",
+        );
+        library.apply_test_results(&second);
+
+        let preserved = library.entries[0].download_test.as_ref().unwrap();
+        assert_eq!(preserved.run_id, previous.run_id);
+        assert_eq!(preserved.tested_at, previous.tested_at);
+        assert_eq!(preserved.result.download_mbps, 85.0);
+        assert_eq!(preserved.result.exclusion_code, None);
     }
 }
