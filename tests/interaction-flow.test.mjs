@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { setImmediate } from 'node:timers/promises'
 import test from 'node:test'
-import { AllResultsPanel, FavoritesPanel, defaultConfig, mountComponent, reactive, setInvokeHandler, favoriteTestChange, comparisonContextDifferences, preferredFavoriteFolder, rememberFavoriteFolder, compactScanProgress, scanModeLabel, readResultPreferences } from './support/component-fixture.mjs'
+import { AllResultsPanel, FavoriteSaveDialog, FavoritesPanel, defaultConfig, mountComponent, reactive, setInvokeHandler, favoriteTestChange, comparisonContextDifferences, preferredFavoriteFolder, rememberFavoriteFolder, compactScanProgress, scanModeLabel, readResultPreferences } from './support/component-fixture.mjs'
 
 function result(ip, averageMs = 30, p95Ms = 60) {
   return { ip, regionCode: 'HK', city: '', colo: 'HKG', observedColos: ['HKG'], tcpMs: 15,
@@ -89,6 +89,50 @@ test('saving an address and editing notes stay available while a measurement is 
   assert.equal(calls.at(-1)[0], 'update_favorite')
   state.action.value = 'deleteEntry'
   await state.submit()
+  assert.equal(calls.length, 2)
+})
+
+test('favorite note limits and counts ignore leading and trailing whitespace like the native store', async context => {
+  const config = defaultConfig()
+  const library = { folders: [{ id: 'home', name: '家用' }], entries: [] }
+  const calls = []
+  setInvokeHandler(async (command, args) => { calls.push([command, args]); return library })
+  const emoji = '😀'
+  const paddedValid = `  \n${emoji.repeat(495)}\t  `
+
+  const panel = mount(context, FavoritesPanel, { desktop: true, config, library })
+  panel.action.value = 'addIp'
+  panel.manualIp.value = '104.16.0.1'
+  panel.folderId.value = 'home'
+  panel.note.value = paddedValid
+  assert.equal(panel.noteLength.value, 495)
+  assert.equal(panel.formInvalid.value, false)
+  await panel.submit()
+  assert.deepEqual(calls, [['add_favorite_ip', { folderId: 'home', ip: '104.16.0.1', note: emoji.repeat(495) }]])
+
+  panel.action.value = 'editEntry'
+  panel.actionEntry.value = { id: 'existing', folderId: 'home' }
+  panel.note.value = paddedValid
+  assert.equal(panel.noteLength.value, 495)
+  assert.equal(panel.formInvalid.value, false)
+  panel.note.value = `  \n${emoji.repeat(501)}\t  `
+  assert.equal(panel.noteLength.value, 501)
+  assert.equal(panel.formInvalid.value, true)
+  await panel.submit()
+  assert.equal(calls.length, 1)
+
+  const candidate = result('104.16.0.1')
+  const dialog = mount(context, FavoriteSaveDialog, { desktop: true, open: true, run: run([candidate]), result: candidate, library })
+  dialog.note.value = paddedValid
+  assert.equal(dialog.noteLength.value, 495)
+  assert.equal(dialog.saveDisabled.value, false)
+  await dialog.save()
+  assert.equal(calls.at(-1)[0], 'save_favorite')
+  assert.equal(calls.at(-1)[1].note, emoji.repeat(495))
+  dialog.note.value = `\n${emoji.repeat(501)}\t`
+  assert.equal(dialog.noteLength.value, 501)
+  assert.equal(dialog.saveDisabled.value, true)
+  await dialog.save()
   assert.equal(calls.length, 2)
 })
 
