@@ -511,6 +511,7 @@ fn load_history(path: &Path, saved: &mut SavedState) -> Option<String> {
     // identifiers here, and move the data on the next successful state save.
     for entry in &mut saved.scan_history {
         entry.file_id = Some(Uuid::new_v4());
+        recover_legacy_measurements(Arc::make_mut(&mut entry.run));
     }
     let mut seen = HashSet::new();
     let mut unavailable = Vec::new();
@@ -522,6 +523,7 @@ fn load_history(path: &Path, saved: &mut SavedState) -> Option<String> {
             let bytes = fs::read(history_path(path, id)).ok()?;
             let mut entry: HistoryEntry = serde_json::from_slice(&bytes).ok()?;
             entry.file_id = Some(id);
+            recover_legacy_measurements(Arc::make_mut(&mut entry.run));
             Some(entry)
         });
         match entry {
@@ -550,6 +552,30 @@ struct MeasurementCheckpoint {
     revision: u64,
     progress: ScanProgress,
     results: Vec<IpResult>,
+}
+
+#[derive(Deserialize)]
+struct CheckpointIdentity {
+    run_id: String,
+}
+
+// Legacy records lack measurementPassed. Recover only formerly eligible rows
+// or the exact old speed-only filter, with the full verification evidence
+// still present. Hard failures never recover.
+fn recover_legacy_measurement_passed(result: &mut IpResult, config: &ScanConfig) {
+    result.measurement_passed = result.has_complete_measurement(config)
+        && (result.measurement_passed
+            || result.eligible
+            || result.has_only_speed_target_exclusion());
+}
+
+fn recover_legacy_measurements(run: &mut ScanRun) {
+    let ScanRun {
+        config, results, ..
+    } = run;
+    for result in results {
+        recover_legacy_measurement_passed(result, config);
+    }
 }
 
 fn checkpoint_path(path: &Path) -> PathBuf {
@@ -594,6 +620,7 @@ fn restore_checkpoint(path: &Path, saved: &mut SavedState) -> Result<Option<Hist
     {
         (HistoryKind::Favorite, &mut job.run)
     } else {
+        clear_checkpoint(path);
         return Ok(None);
     };
 
@@ -602,9 +629,20 @@ fn restore_checkpoint(path: &Path, saved: &mut SavedState) -> Result<Option<Hist
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error.to_string()),
     };
-    let checkpoint: MeasurementCheckpoint =
-        serde_json::from_slice(&bytes).map_err(|error| error.to_string())?;
+    let checkpoint: MeasurementCheckpoint = match serde_json::from_slice(&bytes) {
+        Ok(checkpoint) => checkpoint,
+        Err(error) => {
+            let belongs_to_other_run = serde_json::from_slice::<CheckpointIdentity>(&bytes)
+                .is_ok_and(|identity| identity.run_id != run.id);
+            if belongs_to_other_run {
+                clear_checkpoint(path);
+                return Ok(None);
+            }
+            return Err(error.to_string());
+        }
+    };
     if checkpoint.run_id != run.id || checkpoint.revision <= saved.measurement_revision {
+        clear_checkpoint(path);
         return Ok(None);
     }
     run.progress = checkpoint.progress;
@@ -726,13 +764,7 @@ pub fn load(path: &Path) -> Result<SavedState, String> {
                 result.role = Some("candidate".into());
                 result.mark_cancelled(&run.config);
             }
-            // Legacy records lack measurementPassed. Recover only formerly
-            // eligible rows or the exact old speed-only filter, with the full
-            // verification evidence still present. Hard failures never recover.
-            result.measurement_passed = result.has_complete_measurement(&run.config)
-                && (result.measurement_passed
-                    || result.eligible
-                    || result.has_only_speed_target_exclusion());
+            recover_legacy_measurement_passed(result, &run.config);
             if interrupted {
                 result.apply_recommendation_threshold(&run.config);
             }
@@ -754,6 +786,12 @@ pub fn load(path: &Path) -> Result<SavedState, String> {
                 }
             }
         }
+    }
+    for entry in saved.history_baselines.values_mut() {
+        recover_legacy_measurements(Arc::make_mut(&mut entry.run));
+    }
+    if let Some(job) = saved.favorite_test.as_mut() {
+        recover_legacy_measurements(&mut job.run);
     }
     recover_interrupted_favorite_test(&mut saved, path);
     match checkpoint {
@@ -1159,6 +1197,65 @@ mod tests {
         let reopened = load(&path).unwrap().last_run.unwrap();
         assert_eq!(reopened.status, "completed");
         assert_eq!(reopened.results[0].tcp_ms, 22.0);
+    }
+
+    #[test]
+    fn startup_clears_stale_checkpoint_without_a_running_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.json");
+        let run = legacy_run();
+        let saved = SavedState {
+            last_run: Some(run.clone()),
+            ..Default::default()
+        };
+        save(&path, &saved).unwrap();
+        save_checkpoint(&path, &run, 5).unwrap();
+        assert!(checkpoint_path(&path).is_file());
+
+        let loaded = load_for_startup(&path).unwrap();
+        assert!(!checkpoint_path(&path).exists());
+        assert!(loaded.warning.is_none());
+        let restored = loaded.last_run.unwrap();
+        assert_eq!(restored.id, "legacy-run");
+        assert_eq!(restored.status, "completed");
+    }
+
+    #[test]
+    fn corrupt_checkpoint_from_old_run_is_cleared_without_blocking_current_recovery() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.json");
+        let mut run = legacy_run();
+        run.id = "current-run".into();
+        run.status = "running".into();
+        run.finished_at = None;
+        run.results[0].download_mbps = 12.5;
+        let saved = SavedState {
+            last_run: Some(run),
+            measurement_revision: 4,
+            ..Default::default()
+        };
+        save(&path, &saved).unwrap();
+        let corrupt = serde_json::json!({
+            "run_id": "old-run",
+            "revision": 99,
+            "progress": "corrupt",
+            "results": [],
+        });
+        fs::write(
+            checkpoint_path(&path),
+            serde_json::to_vec(&corrupt).unwrap(),
+        )
+        .unwrap();
+
+        let loaded = load_for_startup(&path).unwrap();
+        assert!(!checkpoint_path(&path).exists());
+        assert!(loaded.warning.is_none());
+        assert!(loaded.needs_save_on_shutdown);
+        let recovered = loaded.last_run.unwrap();
+        assert_eq!(recovered.id, "current-run");
+        assert_eq!(recovered.status, "cancelled");
+        assert_eq!(recovered.results[0].download_mbps, 12.5);
+        assert!(recovery_backups(&path).is_empty());
     }
 
     #[test]
@@ -2844,6 +2941,94 @@ mod tests {
             assert_eq!(config.candidate_pool_size, None);
             assert_eq!(config.regional_candidate_limit, None);
         }
+    }
+
+    #[test]
+    fn legacy_measurement_pass_recovery_covers_archives_favorite_jobs_and_baselines() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.json");
+        let strip_measurement_pass = |run: &mut serde_json::Value| {
+            for field in [
+                "maxTcpMs",
+                "stabilityAttempts",
+                "stabilityLatencyMetric",
+                "tcpLatencyScreening",
+                "stabilityFirst",
+                "precisionMode",
+                "candidatePoolSize",
+                "regionalCandidateLimit",
+                "downloadBudgetEnabled",
+            ] {
+                run["config"].as_object_mut().unwrap().remove(field);
+            }
+            for result in run["results"].as_array_mut().unwrap() {
+                result.as_object_mut().unwrap().remove("measurementPassed");
+            }
+        };
+
+        let mut archived_run = legacy_run();
+        archived_run.id = "archived-legacy".into();
+        let mut archive = serde_json::json!({ "kind": "scan", "run": archived_run });
+        strip_measurement_pass(&mut archive["run"]);
+        let archived_id = Uuid::new_v4();
+        write_atomic(
+            &history_path(&path, archived_id),
+            &serde_json::to_vec(&archive).unwrap(),
+        )
+        .unwrap();
+
+        let mut inline_run = legacy_run();
+        inline_run.id = "inline-legacy".into();
+        let mut inline = serde_json::json!({ "kind": "scan", "run": inline_run });
+        strip_measurement_pass(&mut inline["run"]);
+
+        let mut baseline_run = legacy_run();
+        baseline_run.id = "baseline-legacy".into();
+        let ip = baseline_run.results[0].ip.clone();
+        baseline_run.results.truncate(1);
+        let mut baseline = serde_json::json!({ "kind": "scan", "run": baseline_run });
+        strip_measurement_pass(&mut baseline["run"]);
+
+        let mut favorite_run = legacy_run();
+        favorite_run.id = "favorite-legacy".into();
+        let mut favorite_run = serde_json::to_value(favorite_run).unwrap();
+        strip_measurement_pass(&mut favorite_run);
+        let json = serde_json::json!({
+            "scanHistory": [inline],
+            "scanHistoryFiles": [archived_id],
+            "historyBaselines": { ip.as_str(): baseline },
+            "favoriteTest": {
+                "run": favorite_run,
+                "favoriteIds": [],
+                "baselines": [],
+            },
+        });
+        fs::write(&path, serde_json::to_vec(&json).unwrap()).unwrap();
+
+        let saved = load(&path).unwrap();
+        let expected = [true, true, false, false, false, false, false];
+        assert_eq!(saved.scan_history.len(), 2);
+        for entry in &saved.scan_history {
+            let flags: Vec<_> = entry
+                .run
+                .results
+                .iter()
+                .map(|result| result.measurement_passed)
+                .collect();
+            assert_eq!(flags, expected);
+        }
+        let baseline = saved.history_baselines.get(&ip).unwrap();
+        assert!(baseline.run.results[0].measurement_passed);
+        let flags: Vec<_> = saved
+            .favorite_test
+            .as_ref()
+            .unwrap()
+            .run
+            .results
+            .iter()
+            .map(|result| result.measurement_passed)
+            .collect();
+        assert_eq!(flags, expected);
     }
 
     #[test]
